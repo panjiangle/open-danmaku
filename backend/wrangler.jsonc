@@ -1,0 +1,28 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "open-danmaku-api",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-10",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "open-danmaku-db",
+      "database_id": "65422025-a8eb-4f27-af8a-04ca6bb502e0"
+    }
+  ]
+  // Set admin token as a secret, never commit it in config or source code:
+  // npx wrangler secret put ADMIN_TOKEN
+}
