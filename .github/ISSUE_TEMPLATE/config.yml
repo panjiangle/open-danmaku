@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全问题（请勿公开报告）
+    url: https://github.com/panjiangle/open-danmaku/security/advisories/new
+    about: 漏洞请通过 Security Advisories 私下报告，见 SECURITY.md
