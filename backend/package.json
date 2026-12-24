@@ -1,6 +1,6 @@
 {
   "name": "open-danmaku-api",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Cloudflare Workers + D1 backend for Open Danmaku",
   "type": "module",
@@ -8,7 +8,9 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "db:init": "wrangler d1 execute open-danmaku-db --remote --file=./schema.sql",
-    "types": "wrangler types"
+    "types": "wrangler types",
+    "test": "node --test \"test/*.test.js\"",
+    "check": "node --check src/worker.js && node --check src/lib.js && node --check ../userscript/open-danmaku.user.js"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

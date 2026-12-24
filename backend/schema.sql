@@ -33,3 +33,6 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   key TEXT PRIMARY KEY,
   last_sent_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_danmaku_ip_created ON danmaku(ip_hash, created_at);
+CREATE INDEX IF NOT EXISTS idx_danmaku_user_created ON danmaku(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_danmaku_video_id ON danmaku(video_id, id);
