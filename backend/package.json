@@ -9,7 +9,7 @@
     "deploy": "wrangler deploy",
     "db:init": "wrangler d1 execute open-danmaku-db --remote --file=./schema.sql",
     "types": "wrangler types",
-    "test": "node --test \"test/*.test.js\"",
+    "test": "node --test test/",
     "check": "node --check src/worker.js && node --check src/lib.js && node --check ../userscript/open-danmaku.user.js"
   },
   "devDependencies": {
