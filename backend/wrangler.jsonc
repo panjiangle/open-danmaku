@@ -20,9 +20,19 @@
     {
       "binding": "DB",
       "database_name": "open-danmaku-db",
-      "database_id": "65422025-a8eb-4f27-af8a-04ca6bb502e0"
+      // Replace with the database_id printed by:
+      //   npx wrangler d1 create open-danmaku-db
+      // Existing deployers: keep your own database_id here locally;
+      // do not overwrite it with this placeholder when updating.
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
     }
   ]
-  // Set admin token as a secret, never commit it in config or source code:
-  // npx wrangler secret put ADMIN_TOKEN
+  // Optional plain-text vars (uncomment to restrict which video_id
+  // namespaces this backend accepts; empty/absent = allow all):
+  // "vars": { "ALLOWED_VIDEO_PREFIXES": "hanime1" }
+  //
+  // Secrets are set with wrangler, never committed here or in source:
+  //   npx wrangler secret put ADMIN_TOKEN    (required for admin endpoints)
+  //   npx wrangler secret put IP_HASH_SALT   (optional; changing it changes
+  //                                           IP hashes and existing IP bans)
 }

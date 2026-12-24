@@ -1,9 +1,13 @@
 // ==UserScript==
 // @name         通用无弹幕平台弹幕拓展 (Open Danmaku)
 // @namespace    https://github.com/panjiangle/open-danmaku
-// @version      1.0.0
-// @description  为无原生弹幕的视频网站提供类 B 站风格共享弹幕层、快进键右侧弹幕开关及匿名共享发弹幕能力
+// @version      1.1.0
+// @description  为无原生弹幕的视频网站提供类 B 站风格共享弹幕层与匿名共享发弹幕能力（当前适配 hanime1.me，架构可扩展到其他站点）
 // @author       panjiangle
+// @homepageURL  https://github.com/panjiangle/open-danmaku
+// @supportURL   https://github.com/panjiangle/open-danmaku/issues
+// @updateURL    https://raw.githubusercontent.com/panjiangle/open-danmaku/main/userscript/open-danmaku.user.js
+// @downloadURL  https://raw.githubusercontent.com/panjiangle/open-danmaku/main/userscript/open-danmaku.user.js
 // @match        https://hanime1.me/watch*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -11,6 +15,8 @@
 // @grant        GM_addStyle
 // @connect      open-danmaku-api.open-danmaku.workers.dev
 // @connect      workers.dev
+// @connect      localhost
+// @connect      127.0.0.1
 // @run-at       document-idle
 // @license      MIT
 // ==/UserScript==
@@ -22,6 +28,8 @@
   const REQUEST_TIMEOUT_MS = 8000;
   const COOLDOWN_SECONDS = 5;
   const MAX_TEXT_LEN = 60;
+  const POLL_INTERVAL_MS = 20000;
+  const MAX_ON_SCREEN = 80;
 
   const PRESET_COLORS = [
     "#FFFFFF",
@@ -112,12 +120,48 @@
 
   /* -------------------- Network Layer -------------------- */
 
-  function normalizeApiBase(raw) {
+  /**
+   * Validate a user-entered API base. Only an origin is accepted
+   * (scheme + host + optional port, no path/query/credentials):
+   * https for any host, http only for localhost development.
+   * Returns { ok, value, error } so the UI can show feedback instead
+   * of silently falling back to the default backend.
+   */
+  function validateApiBase(raw) {
     const trimmed = String(raw || "").trim().replace(/\/+$/, "");
-    if (/^https:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(trimmed)) {
-      return trimmed;
+    if (!trimmed) {
+      return { ok: false, value: "", error: "接口地址不能为空" };
     }
-    return DEFAULT_API_BASE;
+    let url;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return { ok: false, value: "", error: "接口地址格式不正确，示例：https://xxx.workers.dev" };
+    }
+    const isLocalhost =
+      url.hostname === "localhost" ||
+      url.hostname === "127.0.0.1" ||
+      url.hostname === "[::1]" ||
+      url.hostname === "::1";
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && isLocalhost)) {
+      return {
+        ok: false,
+        value: "",
+        error: "接口地址必须使用 https（本地开发可用 http://localhost）",
+      };
+    }
+    if (url.username || url.password || url.search || url.hash) {
+      return { ok: false, value: "", error: "接口地址不能包含账号、查询参数或锚点" };
+    }
+    if (url.pathname && url.pathname !== "/") {
+      return { ok: false, value: "", error: "接口地址只能填域名部分，不要带路径" };
+    }
+    return { ok: true, value: url.origin, error: "" };
+  }
+
+  function normalizeApiBase(raw) {
+    const result = validateApiBase(raw);
+    return result.ok ? result.value : DEFAULT_API_BASE;
   }
 
   function fetchJson(method, url, headers, data) {
@@ -317,12 +361,49 @@
         mode: [0, 1, 2].includes(Number(item.mode)) ? Number(item.mode) : 0,
         isSelf: true,
       };
+      // Mark as already emitted so the playback cursor does not spawn the
+      // just-sent item a second time when it reaches its timestamp.
+      normalized._emitted = true;
       this.items.push(normalized);
       this.items.sort((a, b) => a.time - b.time);
-      this.seek(this.video.currentTime || 0, false);
+      this.seek(this.video.currentTime || 0, false, false);
       if (this.getSettings().enabled) {
         this.spawn(normalized);
       }
+    }
+
+    /**
+     * Merge newly polled items without disturbing on-screen danmaku.
+     * Returns the items that were actually new (deduped by id).
+     */
+    mergeItems(newItems) {
+      const knownIds = new Set(
+        this.items.map((it) => it.id).filter((id) => id !== null && id !== undefined)
+      );
+      const fresh = [];
+      for (const it of Array.isArray(newItems) ? newItems : []) {
+        if (it.id !== null && it.id !== undefined && knownIds.has(it.id)) continue;
+        const normalized = {
+          id: it.id,
+          time: Number(it.time) || 0,
+          text: String(it.text || ""),
+          color: typeof it.color === "string" ? it.color : "#FFFFFF",
+          mode: [0, 1, 2].includes(Number(it.mode)) ? Number(it.mode) : 0,
+          isSelf: Boolean(it.isSelf),
+        };
+        if (normalized.id !== null && normalized.id !== undefined) {
+          knownIds.add(normalized.id);
+        }
+        this.items.push(normalized);
+        fresh.push(normalized);
+      }
+      if (fresh.length) {
+        this.items.sort((a, b) => a.time - b.time);
+        // Recompute the cursor for the current playback position without
+        // clearing the screen or re-emitting items already shown.
+        this.seek(this.video.currentTime || 0, false, false);
+      }
+      return fresh;
     }
 
     clearScreen() {
@@ -335,9 +416,12 @@
       this.bottomTracks = [];
     }
 
-    seek(targetTime, resetScreen = true) {
+    seek(targetTime, resetScreen = true, clearEmitted = resetScreen) {
       if (resetScreen) {
         this.clearScreen();
+      }
+      if (clearEmitted) {
+        for (const item of this.items) item._emitted = false;
       }
       let lo = 0;
       let hi = this.items.length;
@@ -369,10 +453,18 @@
 
       const rawKw = String(settings.blockKeywords || "").trim();
       if (!rawKw) return false;
-      const keywords = rawKw
-        .split(/[\n,，]+/)
-        .map((k) => k.trim().toLowerCase())
-        .filter(Boolean);
+      // Cache the parsed keyword list; settings text rarely changes, and
+      // re-splitting it for every spawned item is wasted work.
+      if (!this._keywordCache || this._keywordCache.raw !== rawKw) {
+        this._keywordCache = {
+          raw: rawKw,
+          keywords: rawKw
+            .split(/[\n,，]+/)
+            .map((k) => k.trim().toLowerCase())
+            .filter(Boolean),
+        };
+      }
+      const keywords = this._keywordCache.keywords;
       if (!keywords.length) return false;
       const lowerText = item.text.toLowerCase();
       return keywords.some((kw) => lowerText.includes(kw));
@@ -421,6 +513,7 @@
     spawn(item) {
       const settings = this.getSettings();
       if (!settings.enabled) return;
+      if (this.active.length >= MAX_ON_SCREEN) return;
       if (!item.isSelf && this.isBlocked(item, settings)) return;
 
       this.measure();
@@ -513,9 +606,10 @@
       while (this.cursor < this.items.length) {
         const nextItem = this.items[this.cursor];
         if (nextItem.time <= currentTime + 0.08) {
-          if (currentTime - nextItem.time <= 1.2) {
+          if (!nextItem._emitted && currentTime - nextItem.time <= 1.2) {
             this.spawn(nextItem);
           }
+          nextItem._emitted = true;
           this.cursor++;
         } else {
           break;
@@ -575,7 +669,10 @@
 
   /* -------------------- Styles -------------------- */
 
+  let stylesInjected = false;
   function injectStyles() {
+    if (stylesInjected) return;
+    stylesInjected = true;
     const css = `
       .od-stage {
         position: absolute;
@@ -948,6 +1045,44 @@
         color: #9ca3af;
         margin-bottom: 6px;
       }
+      .od-settings-panel { box-sizing: border-box; }
+      .od-hint {
+        color: #9ca3af;
+        font-size: 11px;
+        line-height: 1.5;
+        margin-top: 4px;
+      }
+      .od-field-error {
+        color: #f87171;
+        font-size: 11px;
+        margin-top: 4px;
+        display: none;
+      }
+      .od-field-error.od-open { display: block; }
+      .od-text-input.od-invalid { border-color: #ef4444; }
+      @media (max-width: 640px) {
+        .od-send-bar {
+          flex-wrap: wrap;
+          gap: 6px;
+          padding: 6px 8px;
+        }
+        .od-count-badge,
+        .od-status-msg,
+        .od-refresh-btn { display: none; }
+        .od-input-wrap { flex: 1 1 100%; order: 5; }
+        .od-input { min-width: 0; }
+        .od-popover {
+          width: min(240px, calc(100vw - 24px));
+          left: 6px;
+          box-sizing: border-box;
+        }
+        .od-settings-panel {
+          width: min(320px, calc(100vw - 24px));
+          right: 6px;
+          max-height: 85%;
+        }
+        .od-send-bar.od-fullscreen { left: 6px; right: 6px; }
+      }
     `;
 
     if (typeof GM_addStyle === "function") {
@@ -998,11 +1133,9 @@
   }
 
   function mountDanmakuApp(adapter, targets) {
-    if (targets.playerRoot.dataset.odMounted === "1") return;
-    targets.playerRoot.dataset.odMounted = "1";
-
     const videoId = adapter.getVideoId(window.location);
-    if (!videoId) return;
+    if (!videoId) return null;
+    targets.playerRoot.dataset.odMounted = "1";
 
     const userId = getOrCreateUserId();
     let settings = loadSettings();
@@ -1010,6 +1143,10 @@
     let selectedColor = "#FFFFFF";
     let selectedMode = 0;
     let cooldownTimer = null;
+    let destroyed = false;
+    let lastSeenId = 0;
+    let pollTimer = null;
+    let pollInFlight = false;
 
     const engine = new DanmakuEngine(targets.video, targets.overlayHost, () => settings);
     engine.applySettings();
@@ -1019,12 +1156,14 @@
     toggleBtn.type = "button";
     toggleBtn.className = "plyr__controls__item plyr__control od-ctrl-btn";
     toggleBtn.setAttribute("aria-label", "弹幕开关");
+    toggleBtn.setAttribute("aria-pressed", "true");
     toggleBtn.title = "开启/关闭弹幕";
 
     const gearBtn = document.createElement("button");
     gearBtn.type = "button";
     gearBtn.className = "plyr__controls__item plyr__control od-ctrl-btn od-gear-btn";
     gearBtn.setAttribute("aria-label", "弹幕设置");
+    gearBtn.setAttribute("aria-expanded", "false");
     gearBtn.title = "弹幕设置与列表";
     gearBtn.innerHTML = createGearSvg();
 
@@ -1048,12 +1187,17 @@
     const switchPill = document.createElement("button");
     switchPill.type = "button";
     switchPill.className = "od-switch-pill";
+    switchPill.setAttribute("aria-label", "弹幕开关");
+    switchPill.setAttribute("aria-pressed", "true");
 
     const styleBtn = document.createElement("button");
     styleBtn.type = "button";
     styleBtn.className = "od-style-btn";
     styleBtn.textContent = "A";
     styleBtn.title = "弹幕颜色与位置";
+    styleBtn.setAttribute("aria-label", "弹幕颜色与位置");
+    styleBtn.setAttribute("aria-haspopup", "true");
+    styleBtn.setAttribute("aria-expanded", "false");
 
     const inputWrap = document.createElement("div");
     inputWrap.className = "od-input-wrap";
@@ -1074,8 +1218,9 @@
 
     const refreshBtn = document.createElement("button");
     refreshBtn.type = "button";
-    refreshBtn.className = "od-mini-btn";
+    refreshBtn.className = "od-mini-btn od-refresh-btn";
     refreshBtn.textContent = "刷新";
+    refreshBtn.setAttribute("aria-label", "刷新弹幕");
 
     const statusEl = document.createElement("span");
     statusEl.className = "od-status-msg";
@@ -1098,10 +1243,14 @@
       chip.type = "button";
       chip.className = "od-mode-chip" + (opt.value === selectedMode ? " od-active" : "");
       chip.textContent = opt.label;
+      chip.setAttribute("aria-label", `${opt.label}弹幕`);
+      chip.setAttribute("aria-pressed", String(opt.value === selectedMode));
       chip.addEventListener("click", () => {
         selectedMode = opt.value;
         modeRow.querySelectorAll(".od-mode-chip").forEach((c, idx) => {
-          c.classList.toggle("od-active", [0, 1, 2][idx] === selectedMode);
+          const active = [0, 1, 2][idx] === selectedMode;
+          c.classList.toggle("od-active", active);
+          c.setAttribute("aria-pressed", String(active));
         });
       });
       modeRow.appendChild(chip);
@@ -1118,11 +1267,15 @@
       dot.className = "od-color-dot" + (hex === selectedColor ? " od-active" : "");
       dot.style.backgroundColor = hex;
       dot.title = hex;
+      dot.setAttribute("aria-label", `弹幕颜色 ${hex}`);
+      dot.setAttribute("aria-pressed", String(hex === selectedColor));
       dot.addEventListener("click", () => {
         selectedColor = hex;
         styleBtn.style.color = hex;
         colorGrid.querySelectorAll(".od-color-dot").forEach((d) => {
-          d.classList.toggle("od-active", d === dot);
+          const active = d === dot;
+          d.classList.toggle("od-active", active);
+          d.setAttribute("aria-pressed", String(active));
         });
       });
       colorGrid.appendChild(dot);
@@ -1194,9 +1347,11 @@
         <div class="od-field">
           <div class="od-field-label"><span>后端接口地址</span></div>
           <div style="display:flex;gap:6px;">
-            <input type="text" class="od-text-input od-in-api">
+            <input type="text" class="od-text-input od-in-api" aria-label="后端接口地址">
             <button type="button" class="od-mini-btn od-save-api">保存</button>
           </div>
+          <div class="od-field-error od-api-error" role="alert"></div>
+          <div class="od-hint">填 https 域名即可（本地开发可用 http://localhost:端口）。切换到自建域名时，Tampermonkey 首次请求会弹窗询问是否允许连接该域名，请确认是你自己的后端再允许。切换后端地址会自动清除已保存的管理员口令。</div>
         </div>
       </div>
       <div class="od-tab-body" data-body="list" style="display:none;">
@@ -1204,9 +1359,11 @@
         <details class="od-admin-box">
           <summary>管理员审核面板（需管理员口令）</summary>
           <div style="display:flex;gap:6px;margin-bottom:8px;">
-            <input type="password" class="od-text-input od-in-admin-token" placeholder="粘贴 ADMIN_TOKEN">
+            <input type="password" class="od-text-input od-in-admin-token" placeholder="粘贴 ADMIN_TOKEN" aria-label="管理员口令">
             <button type="button" class="od-mini-btn od-admin-load">加载</button>
+            <button type="button" class="od-mini-btn od-admin-clear-token">清除口令</button>
           </div>
+          <div class="od-hint">管理员口令会保存在 Tampermonkey 的本地存储中（不是服务器上）。只在你信任的后端地址下填写；不用时建议点「清除口令」。</div>
           <div class="od-list-box od-admin-list"></div>
         </details>
       </div>
@@ -1228,8 +1385,10 @@
     function syncToggleUi() {
       const on = Boolean(settings.enabled);
       toggleBtn.classList.toggle("od-active", on);
+      toggleBtn.setAttribute("aria-pressed", String(on));
       toggleBtn.innerHTML = on ? createDanmakuSvg() : createDanmakuOffSvg();
       switchPill.classList.toggle("od-active", on);
+      switchPill.setAttribute("aria-pressed", String(on));
       switchPill.textContent = on ? "弹幕 开" : "弹幕 关";
       engine.applySettings();
       if (on && !targets.video.paused) {
@@ -1301,7 +1460,10 @@
       settingsPanel.querySelector(".od-val-speed").textContent = `${settings.speed}x`;
 
       settingsPanel.querySelectorAll(".od-area-row .od-mode-chip").forEach((btn) => {
-        btn.classList.toggle("od-active", Number(btn.dataset.area) === Number(settings.area));
+        const active = Number(btn.dataset.area) === Number(settings.area);
+        btn.classList.toggle("od-active", active);
+        btn.setAttribute("aria-pressed", String(active));
+        btn.setAttribute("aria-label", `显示区域 ${btn.textContent}`);
       });
 
       settingsPanel.querySelector(".od-hide-scroll").checked = Boolean(settings.hideScroll);
@@ -1314,6 +1476,35 @@
 
     /* ---- API Actions ---- */
 
+    function noteSeenIds(items, nextAfterId) {
+      for (const item of items) {
+        const id = Number(item?.id);
+        if (Number.isFinite(id) && id > lastSeenId) lastSeenId = id;
+      }
+      const next = Number(nextAfterId);
+      if (Number.isFinite(next) && next > lastSeenId) lastSeenId = next;
+    }
+
+    function mergeLoadedItems(newItems) {
+      const knownIds = new Set(
+        loadedItems.map((it) => it.id).filter((id) => id !== null && id !== undefined)
+      );
+      let added = 0;
+      for (const item of newItems) {
+        if (item.id !== null && item.id !== undefined && knownIds.has(item.id)) continue;
+        if (item.id !== null && item.id !== undefined) knownIds.add(item.id);
+        loadedItems.push(item);
+        added++;
+      }
+      if (added) {
+        loadedItems.sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
+        engine.mergeItems(newItems);
+        countBadge.textContent = `已装填 ${loadedItems.length} 条弹幕`;
+        renderPublicList();
+      }
+      return added;
+    }
+
     async function fetchDanmaku() {
       const apiBase = normalizeApiBase(settings.apiBase);
       try {
@@ -1321,13 +1512,40 @@
           "GET",
           `${apiBase}/api/danmaku?video_id=${encodeURIComponent(videoId)}`
         );
+        if (destroyed) return;
         loadedItems = Array.isArray(res.data?.items) ? res.data.items : [];
+        lastSeenId = 0;
+        noteSeenIds(loadedItems, res.data?.next_after_id);
         engine.setItems(loadedItems);
         countBadge.textContent = `已装填 ${loadedItems.length} 条弹幕`;
         renderPublicList();
       } catch (err) {
+        if (destroyed) return;
         countBadge.textContent = "弹幕离线";
         setStatus(err.message || "拉取失败", true);
+      }
+    }
+
+    async function pollDanmaku() {
+      if (destroyed || pollInFlight || document.hidden || !settings.enabled) return;
+      pollInFlight = true;
+      try {
+        const apiBase = normalizeApiBase(settings.apiBase);
+        const afterParam = lastSeenId > 0 ? `&after_id=${lastSeenId}` : "";
+        const res = await gmRequestJson(
+          "GET",
+          `${apiBase}/api/danmaku?video_id=${encodeURIComponent(videoId)}${afterParam}`
+        );
+        if (destroyed) return;
+        const items = Array.isArray(res.data?.items) ? res.data.items : [];
+        // Old backends ignore after_id and return the full list without
+        // next_after_id; merging dedupes by id either way, so both work.
+        noteSeenIds(items, res.data?.next_after_id);
+        mergeLoadedItems(items);
+      } catch {
+        // Polling is best-effort; the next tick retries silently.
+      } finally {
+        pollInFlight = false;
       }
     }
 
@@ -1369,7 +1587,10 @@
         });
         const item = res.data?.item;
         if (item) {
-          loadedItems.push(item);
+          noteSeenIds([item]);
+          if (!loadedItems.some((it) => it.id !== null && it.id === item.id)) {
+            loadedItems.push(item);
+          }
           engine.addAndEmit(item);
           countBadge.textContent = `已装填 ${loadedItems.length} 条弹幕`;
           renderPublicList();
@@ -1416,39 +1637,88 @@
           txt.textContent = `[#${rowItem.id} s=${rowItem.status}] ${rowItem.text}`;
           txt.title = `${rowItem.text} (user:${rowItem.user_id})`;
 
+          const adminAction = async (fn) => {
+            try {
+              await fn();
+            } catch (err) {
+              setStatus(err.message || "管理员操作失败", true);
+            }
+          };
+
           const delBtn = document.createElement("button");
           delBtn.type = "button";
           delBtn.className = "od-danger-btn";
           delBtn.textContent = "删";
-          delBtn.addEventListener("click", async () => {
-            await gmRequestJson(
-              "DELETE",
-              `${apiBase}/api/admin/danmaku/${rowItem.id}`,
-              null,
-              { "X-Admin-Token": token }
-            );
-            row.remove();
-            fetchDanmaku();
-          });
+          delBtn.addEventListener("click", () =>
+            adminAction(async () => {
+              await gmRequestJson(
+                "DELETE",
+                `${apiBase}/api/admin/danmaku/${rowItem.id}`,
+                null,
+                { "X-Admin-Token": token }
+              );
+              row.remove();
+              fetchDanmaku();
+            })
+          );
+
+          const restoreBtn = document.createElement("button");
+          restoreBtn.type = "button";
+          restoreBtn.className = "od-danger-btn";
+          restoreBtn.textContent = "恢复";
+          restoreBtn.disabled = Number(rowItem.status) === 0;
+          restoreBtn.addEventListener("click", () =>
+            adminAction(async () => {
+              await gmRequestJson(
+                "POST",
+                `${apiBase}/api/admin/danmaku/${rowItem.id}/restore`,
+                {},
+                { "X-Admin-Token": token }
+              );
+              loadAdminList();
+              fetchDanmaku();
+            })
+          );
 
           const banBtn = document.createElement("button");
           banBtn.type = "button";
           banBtn.className = "od-danger-btn";
           banBtn.textContent = "封";
-          banBtn.addEventListener("click", async () => {
-            await gmRequestJson(
-              "POST",
-              `${apiBase}/api/admin/ban`,
-              { danmaku_id: rowItem.id, reason: "管理员封禁" },
-              { "X-Admin-Token": token }
-            );
-            loadAdminList();
-            fetchDanmaku();
-          });
+          banBtn.addEventListener("click", () =>
+            adminAction(async () => {
+              await gmRequestJson(
+                "POST",
+                `${apiBase}/api/admin/ban`,
+                { danmaku_id: rowItem.id, reason: "管理员封禁" },
+                { "X-Admin-Token": token }
+              );
+              loadAdminList();
+              fetchDanmaku();
+            })
+          );
+
+          const unbanBtn = document.createElement("button");
+          unbanBtn.type = "button";
+          unbanBtn.className = "od-danger-btn";
+          unbanBtn.textContent = "解封";
+          unbanBtn.addEventListener("click", () =>
+            adminAction(async () => {
+              await gmRequestJson(
+                "POST",
+                `${apiBase}/api/admin/unban`,
+                { danmaku_id: rowItem.id },
+                { "X-Admin-Token": token }
+              );
+              setStatus("已解除该用户/IP 的封禁（已隐藏弹幕需单独恢复）");
+              loadAdminList();
+            })
+          );
 
           row.appendChild(txt);
           row.appendChild(delBtn);
+          row.appendChild(restoreBtn);
           row.appendChild(banBtn);
+          row.appendChild(unbanBtn);
           adminBox.appendChild(row);
         }
       } catch (err) {
@@ -1471,30 +1741,49 @@
 
     switchPill.addEventListener("click", toggleDanmaku);
 
+    function closeStylePopover() {
+      stylePopover.classList.remove("od-open");
+      styleBtn.setAttribute("aria-expanded", "false");
+    }
+    function closeSettingsPanel() {
+      settingsPanel.classList.remove("od-open");
+      gearBtn.setAttribute("aria-expanded", "false");
+    }
+
     gearBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      settingsPanel.classList.toggle("od-open");
+      const open = settingsPanel.classList.toggle("od-open");
+      gearBtn.setAttribute("aria-expanded", String(open));
     });
 
-    settingsPanel.querySelector(".od-close-panel").addEventListener("click", () => {
-      settingsPanel.classList.remove("od-open");
-    });
+    settingsPanel.querySelector(".od-close-panel").addEventListener("click", closeSettingsPanel);
 
     styleBtn.addEventListener("click", () => {
-      stylePopover.classList.toggle("od-open");
+      const open = stylePopover.classList.toggle("od-open");
+      styleBtn.setAttribute("aria-expanded", String(open));
       syncKeepVisible();
       revealFsBar();
     });
 
-    document.addEventListener("click", (e) => {
+    function onDocumentClick(e) {
       if (!sendBar.contains(e.target)) {
-        stylePopover.classList.remove("od-open");
+        closeStylePopover();
         syncKeepVisible();
       }
       if (!settingsPanel.contains(e.target) && e.target !== gearBtn && !gearBtn.contains(e.target)) {
-        settingsPanel.classList.remove("od-open");
+        closeSettingsPanel();
       }
-    });
+    }
+    document.addEventListener("click", onDocumentClick);
+
+    function onDocumentKeydown(e) {
+      if (e.key === "Escape") {
+        closeStylePopover();
+        closeSettingsPanel();
+        syncKeepVisible();
+      }
+    }
+    document.addEventListener("keydown", onDocumentKeydown);
 
     sendBtn.addEventListener("click", submitDanmaku);
     inputEl.addEventListener("keydown", (e) => {
@@ -1562,15 +1851,47 @@
     });
 
     settingsPanel.querySelector(".od-save-api").addEventListener("click", () => {
-      const val = settingsPanel.querySelector(".od-in-api").value;
-      settings.apiBase = normalizeApiBase(val);
+      const apiInput = settingsPanel.querySelector(".od-in-api");
+      const errorEl = settingsPanel.querySelector(".od-api-error");
+      const result = validateApiBase(apiInput.value);
+      if (!result.ok) {
+        apiInput.classList.add("od-invalid");
+        apiInput.setAttribute("aria-invalid", "true");
+        errorEl.textContent = result.error;
+        errorEl.classList.add("od-open");
+        setStatus(result.error, true);
+        return;
+      }
+      apiInput.classList.remove("od-invalid");
+      apiInput.removeAttribute("aria-invalid");
+      errorEl.textContent = "";
+      errorEl.classList.remove("od-open");
+
+      const changed = result.value !== normalizeApiBase(settings.apiBase);
+      settings.apiBase = result.value;
+      if (changed && settings.adminToken) {
+        // Never carry an admin token over to a different backend.
+        settings.adminToken = "";
+        settingsPanel.querySelector(".od-in-admin-token").value = "";
+        setStatus("接口地址已保存，管理员口令已清除");
+      } else {
+        setStatus("接口地址已保存");
+      }
       saveSettings(settings);
       syncPrefsUi();
+      lastSeenId = 0;
       fetchDanmaku();
-      setStatus("接口地址已保存");
     });
 
     settingsPanel.querySelector(".od-admin-load").addEventListener("click", loadAdminList);
+    settingsPanel
+      .querySelector(".od-admin-clear-token")
+      .addEventListener("click", () => {
+        settings.adminToken = "";
+        saveSettings(settings);
+        settingsPanel.querySelector(".od-in-admin-token").value = "";
+        setStatus("管理员口令已清除");
+      });
 
     // Fullscreen docking & idle auto-hide
     const FS_IDLE_HIDE_MS = 2500;
@@ -1613,7 +1934,8 @@
       scheduleFsHide();
     }
 
-    ["mousemove", "mousedown", "touchstart", "keydown"].forEach((evt) => {
+    const fsRevealEvents = ["mousemove", "mousedown", "touchstart", "keydown"];
+    fsRevealEvents.forEach((evt) => {
       targets.playerRoot.addEventListener(evt, revealFsBar, { passive: true });
     });
 
@@ -1629,9 +1951,7 @@
       }, 0);
     });
 
-    targets.video.addEventListener("play", scheduleFsHide);
-    targets.video.addEventListener("playing", scheduleFsHide);
-    targets.video.addEventListener("pause", () => {
+    function onVideoPauseFs() {
       if (isFullscreenActive) {
         sendBar.classList.remove("od-fs-hidden");
         if (fsIdleTimer) {
@@ -1639,7 +1959,10 @@
           fsIdleTimer = null;
         }
       }
-    });
+    }
+    targets.video.addEventListener("play", scheduleFsHide);
+    targets.video.addEventListener("playing", scheduleFsHide);
+    targets.video.addEventListener("pause", onVideoPauseFs);
 
     function handleFullscreenChange() {
       const fsEl = document.fullscreenElement;
@@ -1669,34 +1992,120 @@
     syncPrefsUi();
     syncToggleUi();
     fetchDanmaku();
+    pollTimer = setInterval(pollDanmaku, POLL_INTERVAL_MS);
+
+    function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      if (pollTimer) clearInterval(pollTimer);
+      if (cooldownTimer) clearInterval(cooldownTimer);
+      if (fsIdleTimer) clearTimeout(fsIdleTimer);
+      document.removeEventListener("click", onDocumentClick);
+      document.removeEventListener("keydown", onDocumentKeydown);
+      document.removeEventListener("fullscreenchange", handleFullscreenChange);
+      fsRevealEvents.forEach((evt) => {
+        targets.playerRoot.removeEventListener(evt, revealFsBar);
+      });
+      targets.video.removeEventListener("play", scheduleFsHide);
+      targets.video.removeEventListener("playing", scheduleFsHide);
+      targets.video.removeEventListener("pause", onVideoPauseFs);
+      engine.destroy();
+      toggleBtn.remove();
+      gearBtn.remove();
+      sendBar.remove();
+      settingsPanel.remove();
+      delete targets.playerRoot.dataset.odMounted;
+    }
+
+    return {
+      destroy,
+      videoId,
+      video: targets.video,
+      playerRoot: targets.playerRoot,
+      isAlive() {
+        return (
+          !destroyed &&
+          targets.playerRoot.isConnected &&
+          targets.video.isConnected &&
+          sendBar.isConnected
+        );
+      },
+    };
   }
 
   /* -------------------- Bootstrap -------------------- */
 
   function init() {
-    const adapter = findMatchingAdapter();
-    if (!adapter) return;
-
     injectStyles();
 
-    const tryMount = () => {
+    let currentApp = null;
+    let checkScheduled = false;
+
+    function ensureMounted() {
+      const adapter = findMatchingAdapter();
+      const videoId = adapter ? adapter.getVideoId(window.location) : null;
+
+      if (!adapter || !videoId) {
+        if (currentApp) {
+          currentApp.destroy();
+          currentApp = null;
+        }
+        return;
+      }
+
       const targets = adapter.findMountTargets();
-      if (targets) {
-        mountDanmakuApp(adapter, targets);
-        return true;
+      if (!targets) {
+        // Player not in the DOM (yet, or being replaced). Keep any existing
+        // app only while its own DOM is still alive.
+        if (currentApp && (currentApp.videoId !== videoId || !currentApp.isAlive())) {
+          currentApp.destroy();
+          currentApp = null;
+        }
+        return;
       }
-      return false;
-    };
 
-    if (tryMount()) return;
+      const stillCurrent =
+        currentApp &&
+        currentApp.videoId === videoId &&
+        currentApp.video === targets.video &&
+        currentApp.playerRoot === targets.playerRoot &&
+        currentApp.isAlive();
+      if (stillCurrent) return;
 
-    const observer = new MutationObserver(() => {
-      if (tryMount()) {
-        observer.disconnect();
+      if (currentApp) {
+        currentApp.destroy();
+        currentApp = null;
       }
+      currentApp = mountDanmakuApp(adapter, targets);
+    }
+
+    function scheduleCheck() {
+      if (checkScheduled) return;
+      checkScheduled = true;
+      setTimeout(() => {
+        checkScheduled = false;
+        ensureMounted();
+      }, 250);
+    }
+
+    ensureMounted();
+
+    // SPA navigation and player replacement: watch DOM mutations, history
+    // navigation, and (as a cheap safety net for pushState-only changes
+    // that produce no observable mutation) a 1s URL/player check.
+    const observer = new MutationObserver((records) => {
+      // Ignore mutations caused by our own UI/engine (danmaku spawning etc.).
+      const relevant = records.some((record) => {
+        const node =
+          record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        return !node?.closest?.(".od-stage, .od-send-bar, .od-settings-panel");
+      });
+      if (relevant) scheduleCheck();
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    setTimeout(() => observer.disconnect(), 15000);
+    window.addEventListener("popstate", scheduleCheck);
+    window.addEventListener("hashchange", scheduleCheck);
+    setInterval(ensureMounted, 1000);
   }
 
   init();
