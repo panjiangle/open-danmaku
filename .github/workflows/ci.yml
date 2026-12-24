@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Syntax check (worker, lib, userscript)
+        run: |
+          node --check backend/src/worker.js
+          node --check backend/src/lib.js
+          node --check userscript/open-danmaku.user.js
+      - name: Backend tests
+        working-directory: backend
+        run: npm test
